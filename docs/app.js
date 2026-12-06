@@ -1218,7 +1218,15 @@ function applyEditsToRows() {
       state.rows.push(r);
       byRow.set(e.sheet_row, r);
     }
-    if (!r || !identityMatchesRow(e.ident, r)) {
+    // Staleness is judged against the row AS LOADED (state.baseline, reset
+    // from the fresh snapshot right before every replay) — never against `r`,
+    // which this loop is rewriting. A drag-reorder edits gsisId/displayName
+    // themselves, so checking the live row made every edit after the gsisId
+    // one look stale and get dropped, leaving rows with one player's ids and
+    // another's jersey/name. Browser-added rows have no sheet row to go stale.
+    const virtual = isVirtualSheetRow(e.sheet_row);
+    const loaded = state.baseline.get(e.sheet_row);
+    if (!r || (!virtual && !identityMatchesRow(e.ident, loaded || r))) {
       stale.push(e);
       continue;
     }

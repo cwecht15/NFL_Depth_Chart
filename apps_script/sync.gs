@@ -28,7 +28,7 @@ const SPREADSHEET_ID    = "1XHXiR__p7h2JVLKNkS-F9aiKZjhar78YubQklW_baQA";
 // targeted explicitly via Settings → Target tab if you want a sandbox.
 const DEFAULT_TARGET_TAB = "DepthCharts";
 // Bump when redeploying so `GET <exec-url>` shows which build is live.
-const SCRIPT_VERSION = "2026-09-01-delete-team-inserts";
+const SCRIPT_VERSION = "2026-12-06-name-formulas-slot-inserts";
 
 // Row 4 of the target tab carries cell notes that name the JSON key for
 // each column. Row 5 is the first data row.
@@ -528,6 +528,39 @@ function _readTargetTab(sheet) {
     }
   }
 
+  // displayName is a per-row lookup formula keyed off eliasId (not a row-4
+  // ARRAYFORMULA), so it isn't in formulaCols. Record which rows still hold
+  // that formula so a sync never flattens it into literal text.
+  const nameFormulaRows = new Set();
+  const nameCol = keyToCol["displayName"];
+  if (nameCol && lastRow >= DATA_START_ROW) {
+    const f = sheet.getRange(DATA_START_ROW, nameCol, lastRow - DATA_START_ROW + 1, 1).getFormulas();
+    for (let r = 0; r < f.length; r++) {
+      if (f[r][0]) nameFormulaRows.add(DATA_START_ROW + r);
+    }
+  }
+
+  // Lazy eliasId -> exists-in-Rosters lookup (only read when a displayName
+  // decision actually needs it).
+  let rosterIds = null;
+  function inRosters(eliasId) {
+    const id = String(eliasId || "").trim();
+    if (!id) return false;
+    if (rosterIds === null) {
+      rosterIds = new Set();
+      const ros = sheet.getParent().getSheetByName(ROSTERS_TAB);
+      const n = ros ? ros.getLastRow() - 1 : 0;
+      if (n > 0) {
+        const ids = ros.getRange(2, ROSTERS_ID_COL, n, 1).getDisplayValues();
+        const names = ros.getRange(2, ROSTERS_NAME_COL, n, 1).getDisplayValues();
+        for (let i = 0; i < ids.length; i++) {
+          if (ids[i][0] && names[i][0]) rosterIds.add(String(ids[i][0]).trim());
+        }
+      }
+    }
+    return rosterIds.has(id);
+  }
+
   return {
     keyToCol,
     colToKey,
@@ -535,7 +568,47 @@ function _readTargetTab(sheet) {
     current,
     lastCol,
     highestDataRow,
+    nameFormulaRows,
+    inRosters,
   };
+}
+
+// --- Per-row formulas ------------------------------------------------------
+//
+// Two DepthCharts columns carry a formula in every data row rather than one
+// ARRAYFORMULA in row 4: displayName (looked up from Rosters by eliasId) and
+// depthOrder (running COUNTIFS of team + depthPosition). Rows this script
+// creates must carry them too, or the row shows a typed-in name that never
+// follows its ids and has no depth order.
+
+const ROSTERS_TAB      = "Rosters";
+const ROSTERS_ID_COL   = 2; // B: esbId / eliasId
+const ROSTERS_NAME_COL = 7; // G: displayName
+const ORDERED_CATEGORIES = ["OFF", "DEF", "ST"];
+
+function _colLetter(n) {
+  let s = "";
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    s = String.fromCharCode(65 + r) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+function _displayNameFormula(target, rowNum) {
+  const g = _colLetter(target.keyToCol["eliasId"]) + rowNum;
+  const ids   = "Rosters!$" + _colLetter(ROSTERS_ID_COL)   + "$2:$" + _colLetter(ROSTERS_ID_COL);
+  const names = "Rosters!$" + _colLetter(ROSTERS_NAME_COL) + "$2:$" + _colLetter(ROSTERS_NAME_COL);
+  return '=IF(' + g + '="","",IFERROR(INDEX(' + names + ', MATCH(' + g + ', ' + ids + ', 0)),""))';
+}
+
+function _depthOrderFormula(target, rowNum) {
+  const w  = _colLetter(target.keyToCol["team"]);
+  const ad = _colLetter(target.keyToCol["depthPosition"]);
+  return '=IF(OR(' + w + rowNum + '="", ' + ad + rowNum + '=""), NA(), COUNTIFS($' +
+    w + '$' + DATA_START_ROW + ':' + w + rowNum + ', ' + w + rowNum + ', $' +
+    ad + '$' + DATA_START_ROW + ':' + ad + rowNum + ', ' + ad + rowNum + '))';
 }
 
 function _computeDiff(rows, target) {
@@ -581,6 +654,15 @@ function _computeDiff(rows, target) {
         ["TRUE","FALSE"].indexOf(desired.toUpperCase()) >= 0 &&
         desired.toUpperCase() === before.toUpperCase()
       ) continue;
+      if (key === "displayName" && target.keyToCol["eliasId"] && target.inRosters(row.eliasId)) {
+        // The row's (possibly new) eliasId resolves in Rosters, so the lookup
+        // formula is the source of truth for the name. If the formula is
+        // still there, leave it — it follows the eliasId written above. If
+        // the cell had been flattened to text, put the formula back.
+        if (target.nameFormulaRows.has(sr)) continue;
+        updates.push({ row: sr, col, key, before, after: desired, formula: _displayNameFormula(target, sr) });
+        continue;
+      }
       updates.push({ row: sr, col, key, before, after: desired });
     }
   }
@@ -636,24 +718,54 @@ function _applyUpdates(sheet, updates) {
       // Per-cell setValue is safe: only the cell we're targeting changes,
       // so neighboring formula cells (and the row-4 ARRAYFORMULA spill) are
       // not disturbed.
-      sheet.getRange(rowNum, u.col).setValue(u.after);
+      if (u.formula) sheet.getRange(rowNum, u.col).setFormula(u.formula);
+      else sheet.getRange(rowNum, u.col).setValue(u.after);
       written++;
     }
   });
   return written;
 }
 
-function _buildAppendMatrix(appendRows, target) {
+function _buildAppendMatrix(appendRows, target, startRow) {
   // Build a rows × lastCol matrix. Formula columns get empty strings so
-  // the row-4 ARRAYFORMULA spills into them automatically.
+  // the row-4 ARRAYFORMULA spills into them automatically. `startRow` is the
+  // sheet row the first matrix line lands on at write time; the per-row
+  // formulas reference it (later inserts above re-point them automatically).
+  const k = target.keyToCol;
   const matrix = [];
-  for (const row of appendRows) {
+  for (let i = 0; i < appendRows.length; i++) {
+    const row = appendRows[i];
+    const rowNum = startRow + i;
     const line = new Array(target.lastCol).fill("");
-    for (const key of Object.keys(target.keyToCol)) {
+    for (const key of Object.keys(k)) {
       if (!MANUAL_KEYS.has(key)) continue;
-      const col = target.keyToCol[key];
+      const col = k[key];
       if (target.formulaCols.has(col)) continue;
       line[col - 1] = _toCellString(row[key]);
+    }
+    const cat = _toCellString(row.depthPositionCategory).trim().toUpperCase();
+
+    // Name: lookup formula whenever the player is in Rosters; the typed name
+    // only survives for placeholders (ROOKIE###) the lookup can't resolve.
+    if (k["displayName"] && k["eliasId"] && !target.formulaCols.has(k["displayName"]) &&
+        target.inRosters(row.eliasId)) {
+      line[k["displayName"] - 1] = _displayNameFormula(target, rowNum);
+    }
+    // Depth order: same running COUNTIFS every hand-entered active row has.
+    // Reserve categories (IR / PS / SUS) are left unranked, as in the sheet.
+    if (k["depthOrder"] && k["team"] && k["depthPosition"] &&
+        !target.formulaCols.has(k["depthOrder"]) && ORDERED_CATEGORIES.indexOf(cat) >= 0) {
+      line[k["depthOrder"] - 1] = _depthOrderFormula(target, rowNum);
+    }
+    // Status description: the editor's add form doesn't set one.
+    if (k["statusDescription"] && !target.formulaCols.has(k["statusDescription"]) &&
+        !line[k["statusDescription"] - 1]) {
+      if (ORDERED_CATEGORIES.indexOf(cat) >= 0) line[k["statusDescription"] - 1] = "Active";
+      else if (cat === "IR" || cat === "PS") line[k["statusDescription"] - 1] = cat;
+    }
+    // Checkbox columns: explicit FALSE rather than blank.
+    for (const b of ["isEdge", "freeAgentSigning", "isTradeAcquisition"]) {
+      if (k[b] && !target.formulaCols.has(k[b]) && !line[k[b] - 1]) line[k[b] - 1] = "FALSE";
     }
     matrix.push(line);
   }
@@ -669,38 +781,55 @@ function _applyAppends(sheet, appends, target) {
   const numRows = appends.length;
   if (numRows === 0) return { startRow: target.highestDataRow + 1, numRows, blocks: [], insertAnchors: [] };
 
-  // Last existing sheet row per team.
+  // Last existing sheet row per team, per team+category, and per
+  // team+category+depthPosition. A new player goes directly under the most
+  // specific group that already exists: depthOrder is a running COUNTIFS down
+  // the sheet, so an RB dropped at the bottom of the team block (below the
+  // IR / practice-squad RBs) would be ranked behind them.
   const lastRowByTeam = {};
+  const lastRowByCat  = {};
+  const lastRowBySlot = {};
+  const bump = (map, key, rowNum) => { if (!map[key] || rowNum > map[key]) map[key] = rowNum; };
+  const norm = (v) => String(v == null ? "" : v).trim().toUpperCase();
   for (const rowStr of Object.keys(target.current)) {
     const rowNum = Number(rowStr);
-    const t = _normalizeTeam(target.current[rowStr].team || "");
+    const cur = target.current[rowStr];
+    const t = _normalizeTeam(cur.team || "");
     if (!t) continue;
-    if (!lastRowByTeam[t] || rowNum > lastRowByTeam[t]) lastRowByTeam[t] = rowNum;
+    bump(lastRowByTeam, t, rowNum);
+    bump(lastRowByCat,  t + "|" + norm(cur.depthPositionCategory), rowNum);
+    bump(lastRowBySlot, t + "|" + norm(cur.depthPositionCategory) + "|" + norm(cur.depthPosition), rowNum);
   }
 
-  // Group appends by team, preserving payload order within each group.
-  const groups = {}; // team -> rows
+  // Group appends by anchor row, preserving payload order within each group.
+  const groups = {}; // anchor row -> { team, rows }
   const bottom = []; // no anchor → appended below everything
   for (const row of appends) {
     const t = _normalizeTeam(row.team || "");
-    if (t && lastRowByTeam[t]) {
-      if (!groups[t]) groups[t] = [];
-      groups[t].push(row);
+    const cat = norm(row.depthPositionCategory);
+    const anchor = t && (
+      lastRowBySlot[t + "|" + cat + "|" + norm(row.depthPosition)] ||
+      lastRowByCat[t + "|" + cat] ||
+      lastRowByTeam[t]
+    );
+    if (anchor) {
+      if (!groups[anchor]) groups[anchor] = { team: t, rows: [] };
+      groups[anchor].rows.push(row);
     } else {
       bottom.push(row);
     }
   }
 
-  // Insert per-team blocks in DESCENDING anchor order: an insert only shifts
-  // rows below it, so lower anchors stay valid while we work down the sheet.
+  // Insert blocks in DESCENDING anchor order: an insert only shifts rows
+  // below it, so lower anchors stay valid while we work down the sheet.
   const anchored = Object.keys(groups)
-    .map((t) => ({ team: t, anchor: lastRowByTeam[t], rows: groups[t] }))
+    .map((a) => ({ team: groups[a].team, anchor: Number(a), rows: groups[a].rows }))
     .sort((a, b) => b.anchor - a.anchor);
   const insertAnchors = []; // { anchor, numRows } in original row numbering
   for (const g of anchored) {
     sheet.insertRowsAfter(g.anchor, g.rows.length);
     sheet.getRange(g.anchor + 1, 1, g.rows.length, target.lastCol)
-      .setValues(_buildAppendMatrix(g.rows, target));
+      .setValues(_buildAppendMatrix(g.rows, target, g.anchor + 1));
     insertAnchors.push({ anchor: g.anchor, numRows: g.rows.length });
   }
 
@@ -718,7 +847,7 @@ function _applyAppends(sheet, appends, target) {
   if (bottom.length > 0) {
     const bottomStart = target.highestDataRow + totalInserted + 1;
     sheet.getRange(bottomStart, 1, bottom.length, target.lastCol)
-      .setValues(_buildAppendMatrix(bottom, target));
+      .setValues(_buildAppendMatrix(bottom, target, bottomStart));
     blocks.push({ team: "", startRow: bottomStart, numRows: bottom.length });
   }
 
